@@ -1,0 +1,28 @@
+- hosts: ngnix
+  become: true
+  become_user: root
+  become_method: sudo
+  tasks:
+    - name: Install Nginx
+      apt:
+        name: nginx
+        state: present
+        update_cache: yes
+
+    - name: Start and enable Nginx service
+      systemd:
+        name: nginx
+        state: started
+        enabled: yes
+        masked: no
+    - name: ensure nginx is running
+      service:
+        name: nginx
+        state: started
+    - name: Create index.html
+      copy:
+        dest: /var/www/html/index.html
+        content: "<html><body><h1>Welcome to IT662 Assignment Project!</h1></body></html>"
+        owner: www-data
+        group: www-data
+        mode: '0644'

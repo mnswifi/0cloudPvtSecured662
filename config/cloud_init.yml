@@ -1,0 +1,12 @@
+#cloud-config
+users:
+  - name: ubuntu
+    lock_passwd: true
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    groups: users, admin
+    shell: /bin/bash
+    ssh_authorized_keys:
+      - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA8YeOJ7u+XmjyJZKGYB7sUS2P1tlrVxcqhXz9lL41An 0cloudarch
+
+ssh_pwauth: false
+disable_root: false
