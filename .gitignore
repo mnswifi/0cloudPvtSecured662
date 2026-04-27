@@ -6,6 +6,7 @@ terraform.tfstate.backup
 *.tfplan
 .tfplan
 .terraform/
+tf*
 
 # Ignore variable and secret files
 *.tfvars
