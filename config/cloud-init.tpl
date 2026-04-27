@@ -3,7 +3,11 @@ hostname: ${hostname}
 
 users:
   - name: ubuntu
+%{ if try(password, "") != "" ~}
+    lock_passwd: false
+%{ else ~}
     lock_passwd: true
+%{ endif ~}
     ssh_authorized_keys:
       - ${ssh_key}
     sudo: ALL=(ALL) NOPASSWD:ALL
@@ -12,6 +16,13 @@ users:
 
 ssh_pwauth: false
 disable_root: false
+
+%{ if try(password, "") != "" ~}
+chpasswd:
+  expire: false
+  list: |
+    ubuntu:${password}
+%{ endif ~}
 
 package_update: true
 %{ if length(write_files) > 0 ~}

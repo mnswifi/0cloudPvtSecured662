@@ -24,8 +24,43 @@ variable "ubuntu_image_url" {
 #   default     = "~/.ssh/appserver"
 # }
 
+variable "mode" {
+  description = "the mode to use for the cloud-init disk"
+  default     = "nat"
+}
 variable "ssh_public_key" {
   description = "the public key to inject into cloud-init"
   default     = "~/.ssh/0cloudarch.pub"
   sensitive   = true
+}
+
+variable "vault_id" {
+  description = "Optional Vault SSH role name used by the signing test"
+  type        = string
+  default     = ""
+}
+
+variable "vault_address" {
+  description = "Vault API address used by Terraform Vault provider"
+  type        = string
+  default     = "http://127.0.0.1:8200"
+}
+
+variable "vault_token" {
+  description = "Vault token for Terraform Vault provider"
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "enable_vault_sign_test" {
+  description = "Enable the optional Vault SSH signing data source"
+  type        = bool
+  default     = false
+}
+
+variable "vault_ssh_pub_key" {
+  description = "Optional public key used by the Vault SSH signing test"
+  type        = string
+  default     = ""
 }

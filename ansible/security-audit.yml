@@ -1,0 +1,57 @@
+- name: Audit firewall router hardening
+  hosts: firewall
+  gather_facts: false
+  tasks:
+    - name: Verify IPv4 forwarding is enabled
+      ansible.builtin.command: sysctl -n net.ipv4.ip_forward
+      register: ip_forward
+      changed_when: false
+      failed_when: ip_forward.stdout | trim != '1'
+
+    - name: Verify firewall rules file exists
+      ansible.builtin.stat:
+        path: /etc/iptables/rules.v4
+      register: fw_rules
+
+    - name: Assert firewall rules file is present
+      ansible.builtin.assert:
+        that:
+          - fw_rules.stat.exists
+          - fw_rules.stat.isreg
+
+- name: Audit management hardening
+  hosts: management
+  gather_facts: false
+  tasks:
+    - name: Verify Vault service is enabled and running
+      ansible.builtin.command: systemctl is-active vault
+      register: vault_active
+      changed_when: false
+      failed_when: vault_active.stdout | trim != 'active'
+
+    - name: Verify Wazuh manager service is enabled and running
+      ansible.builtin.command: systemctl is-active wazuh-manager
+      register: wazuh_manager_active
+      changed_when: false
+      failed_when: wazuh_manager_active.stdout | trim != 'active'
+
+- name: Audit Wazuh agents on managed servers
+  hosts: agents
+  gather_facts: false
+  tasks:
+    - name: Verify Wazuh agent service is running
+      ansible.builtin.command: systemctl is-active wazuh-agent
+      register: wazuh_agent_active
+      changed_when: false
+      failed_when: wazuh_agent_active.stdout | trim != 'active'
+
+- name: Audit host firewalls on web, app, and db
+  hosts: web:app:db
+  gather_facts: false
+  tasks:
+    - name: Verify UFW is active
+      ansible.builtin.command: ufw status
+      register: ufw_status
+      changed_when: false
+      failed_when: "'Status: active' not in ufw_status.stdout"
+

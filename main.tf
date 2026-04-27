@@ -22,6 +22,22 @@ resource "libvirt_volume" "ubuntu_base" {
 }
 
 ########################
+# Segmented Networks
+########################
+
+resource "libvirt_network" "segments" {
+  for_each = local.networks
+
+  name = each.key
+  # Option A: WAN reaches host internet through libvirt NAT; all other lab segments stay isolated behind firewall VM routing.
+  mode      = each.key == "wan" ? "nat" : "none"
+  # bridge    = null
+  domain    = "${each.key}.lab"
+  addresses = [each.value.cidr]
+  autostart = true
+}
+
+########################
 # VM DISK - PER VM OVERLAY
 ########################
 
@@ -47,13 +63,14 @@ resource "libvirt_cloudinit_disk" "vm_init" {
   user_data = templatefile("${path.module}/config/cloud-init.tpl", {
     hostname    = each.value.hostname
     ssh_key     = local.ssh_key
+    password    = try(each.value.password, "")
     write_files = try(each.value.write_files, [])
     packages    = try(each.value.packages, [])
     commands    = try(each.value.command, [])
   })
 
   network_config = templatefile("${path.module}/config/network_config.tpl", {
-    ip_address = local.vms[each.key].ip
+    interfaces = local.vms[each.key].interfaces
   })
 }
 
@@ -84,10 +101,22 @@ resource "libvirt_domain" "domain-ubuntu" {
     volume_id = libvirt_volume.vm_disks[each.key].id
   }
 
-  network_interface {
-    network_name   = "default"
-    wait_for_lease = false
-    hostname       = "${each.key}-server"
+  dynamic "console" {
+    for_each = each.key == "firewall" ? [1] : []
+    content {
+      type        = "pty"
+      target_type = "serial"
+      target_port = "0"
+    }
+  }
+
+  dynamic "network_interface" {
+    for_each = { for idx, nic in each.value.interfaces : idx => nic }
+    content {
+      network_name   = libvirt_network.segments[network_interface.value.network].name
+      wait_for_lease = false
+      hostname       = "${each.key}-${network_interface.value.name}"
+    }
   }
 
 

@@ -1,0 +1,20 @@
+ansible_user: ubuntu
+ansible_become: true
+ansible_ssh_private_key_file: ~/.ssh/0cloudarch
+
+wazuh_manager_ip: 192.168.14.2
+web_internal_ip: 192.168.13.2
+web_public_ip: 192.168.12.2
+bastion_internal_ip: 192.168.11.2
+# Firewall IP on bastion_ext segment; bastion SSH is restricted to this source.
+firewall_bastion_ext_ip: 192.168.10.254
+app_ip: 192.168.15.2
+db_ip: 192.168.16.2
+app_port: 3000
+
+# Access firewall admin SSH from host/libvirt side of WAN network.
+firewall_wan_admin_cidr: 10.254.0.0/24
+# Exposed ports on firewall WAN IP -> internal services.
+web_public_port: 8080
+wazuh_dashboard_public_port: 5601
+app_public_port: 13000

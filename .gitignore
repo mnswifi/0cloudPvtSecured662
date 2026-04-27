@@ -1,0 +1,49 @@
+# Ignore Terraform state and plan files
+*.tfstate
+*.tfstate.*
+terraform.tfstate
+terraform.tfstate.backup
+*.tfplan
+.tfplan
+.terraform/
+
+# Ignore variable and secret files
+*.tfvars
+*.tfvars.json
+*.secret
+vault.tf
+
+# Ignore Ansible local inventory and generated artifacts
+inventory.ini
+ansible/facts_cache/
+ansible/*.retry
+ansible/*.cache
+ansible/roles/*/files/
+ansible/roles/*/tmp/
+reports/generated/
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+venv/
+env/
+.env
+
+# Scripts
+*.log
+
+# Editor directories and files
+.vscode/
+.idea/
+*.iml
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Misc
+*.bak
+*.swp
+

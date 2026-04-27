@@ -1,0 +1,60 @@
+- name: Verify policy from web server perspective
+  hosts: web
+  gather_facts: false
+  tasks:
+    - name: Verify web can reach app on port {{ app_port }}
+      ansible.builtin.shell: timeout 5 bash -lc '</dev/tcp/{{ app_ip }}/{{ app_port }}'
+      register: web_to_app
+      changed_when: false
+      failed_when: web_to_app.rc != 0
+
+    - name: Verify web cannot reach db on port 3306
+      ansible.builtin.shell: timeout 5 bash -lc '</dev/tcp/{{ db_ip }}/3306'
+      register: web_to_db
+      changed_when: false
+      failed_when: web_to_db.rc == 0
+
+    - name: Verify web cannot SSH to app
+      ansible.builtin.shell: timeout 5 bash -lc '</dev/tcp/{{ app_ip }}/22'
+      register: web_to_app_ssh
+      changed_when: false
+      failed_when: web_to_app_ssh.rc == 0
+
+    - name: Verify web cannot SSH to db
+      ansible.builtin.shell: timeout 5 bash -lc '</dev/tcp/{{ db_ip }}/22'
+      register: web_to_db_ssh
+      changed_when: false
+      failed_when: web_to_db_ssh.rc == 0
+
+- name: Verify policy from app server perspective
+  hosts: app
+  gather_facts: false
+  tasks:
+    - name: Verify app can reach db on port 3306
+      ansible.builtin.shell: timeout 5 bash -lc '</dev/tcp/{{ db_ip }}/3306'
+      register: app_to_db
+      changed_when: false
+      failed_when: app_to_db.rc != 0
+
+- name: Verify bastion SSH access policy
+  hosts: bastion
+  gather_facts: false
+  tasks:
+    - name: Verify bastion can SSH to web
+      ansible.builtin.shell: timeout 5 bash -lc '</dev/tcp/{{ web_internal_ip }}/22'
+      register: bastion_to_web_ssh
+      changed_when: false
+      failed_when: bastion_to_web_ssh.rc != 0
+
+    - name: Verify bastion can SSH to app
+      ansible.builtin.shell: timeout 5 bash -lc '</dev/tcp/{{ app_ip }}/22'
+      register: bastion_to_app_ssh
+      changed_when: false
+      failed_when: bastion_to_app_ssh.rc != 0
+
+    - name: Verify bastion can SSH to db
+      ansible.builtin.shell: timeout 5 bash -lc '</dev/tcp/{{ db_ip }}/22'
+      register: bastion_to_db_ssh
+      changed_when: false
+      failed_when: bastion_to_db_ssh.rc != 0
+

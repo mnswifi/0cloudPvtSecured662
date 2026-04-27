@@ -1,28 +1,271 @@
-- hosts: ngnix
-  become: true
-  become_user: root
-  become_method: sudo
-  tasks:
-    - name: Install Nginx
-      apt:
-        name: nginx
-        state: present
-        update_cache: yes
+- name: Configure dedicated firewall router VM
+  hosts: firewall
+  gather_facts: true
+  pre_tasks:
+    - name: Wait for DNS resolution on the firewall WAN path
+      ansible.builtin.command: getent hosts archive.ubuntu.com
+      register: firewall_dns_check
+      changed_when: false
+      retries: 12
+      delay: 5
+      until: firewall_dns_check.rc == 0
 
-    - name: Start and enable Nginx service
-      systemd:
-        name: nginx
+    - name: Wait for outbound HTTP access on the firewall WAN path
+      ansible.builtin.command: python3 -c "import urllib.request; urllib.request.urlopen('http://archive.ubuntu.com', timeout=10)"
+      register: firewall_http_check
+      changed_when: false
+      retries: 12
+      delay: 5
+      until: firewall_http_check.rc == 0
+  tasks:
+    - name: Enable IPv4 forwarding immediately
+      ansible.builtin.command: sysctl -w net.ipv4.ip_forward=1
+      changed_when: true
+
+    - name: Persist IPv4 forwarding in sysctl config
+      ansible.builtin.lineinfile:
+        path: /etc/sysctl.conf
+        regexp: '^#?net\.ipv4\.ip_forward\s*=.*$'
+        line: net.ipv4.ip_forward=1
+
+    - name: Install firewall persistence/tooling package (best effort)
+      block:
+        - name: Try to install iptables-persistent
+          ansible.builtin.apt:
+            name: iptables-persistent
+            state: present
+            update_cache: true
+          register: firewall_iptables_pkg
+          retries: 3
+          delay: 10
+          until: firewall_iptables_pkg is succeeded
+      rescue:
+        - name: Fallback to base iptables package when persistence package is unavailable
+          ansible.builtin.apt:
+            name: iptables
+            state: present
+            update_cache: true
+
+        - name: Ensure iptables rules directory exists
+          ansible.builtin.file:
+            path: /etc/iptables
+            state: directory
+            owner: root
+            group: root
+            mode: "0755"
+
+    - name: Deploy firewall forwarding rules
+      ansible.builtin.template:
+        src: templates/firewall.rules.v4.j2
+        dest: /etc/iptables/rules.v4
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Apply firewall rules
+      ansible.builtin.command: iptables-restore /etc/iptables/rules.v4
+      changed_when: true
+
+- name: Base packages on all Linux servers
+  hosts: linux
+  gather_facts: true
+  pre_tasks:
+    - name: Point the default routed interface at the firewall DNS path
+      ansible.builtin.shell: |
+        set -eu
+        resolvectl dns {{ ansible_default_ipv4.interface }} 10.254.0.1
+        resolvectl domain {{ ansible_default_ipv4.interface }} ~.
+      changed_when: true
+  tasks:
+    - name: Install common prerequisites
+      ansible.builtin.apt:
+        name:
+          - ca-certificates
+          - curl
+          - gpg
+          - ufw
+        state: present
+        update_cache: true
+      register: linux_prereqs
+      retries: 5
+      delay: 10
+      until: linux_prereqs is succeeded
+
+- name: Configure management server with Vault and Wazuh manager
+  hosts: management
+  gather_facts: true
+  tasks:
+    - name: Add HashiCorp archive keyring
+      ansible.builtin.shell: |
+        set -eu
+        curl -fsSL https://apt.releases.hashicorp.com/gpg | gpg --dearmor -o /usr/share/keyrings/hashicorp-archive-keyring.gpg
+      args:
+        creates: /usr/share/keyrings/hashicorp-archive-keyring.gpg
+
+    - name: Add HashiCorp APT repository
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list.d/hashicorp.list
+        mode: "0644"
+        content: |
+          deb [arch=amd64 signed-by=/usr/share/keyrings/hashicorp-archive-keyring.gpg] https://apt.releases.hashicorp.com {{ ansible_distribution_release }} main
+
+    - name: Add Wazuh archive keyring
+      ansible.builtin.shell: |
+        set -eu
+        curl -fsSL https://packages.wazuh.com/key/GPG-KEY-WAZUH | gpg --dearmor -o /usr/share/keyrings/wazuh.gpg
+      args:
+        creates: /usr/share/keyrings/wazuh.gpg
+
+    - name: Add Wazuh APT repository
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list.d/wazuh.list
+        mode: "0644"
+        content: |
+          deb [signed-by=/usr/share/keyrings/wazuh.gpg] https://packages.wazuh.com/4.x/apt/ stable main
+
+    - name: Install Vault and Wazuh manager
+      ansible.builtin.apt:
+        name:
+          - vault
+          - wazuh-manager
+        state: present
+        update_cache: true
+      register: management_packages
+      retries: 5
+      delay: 15
+      until: management_packages is succeeded
+
+    - name: Enable Vault service
+      ansible.builtin.systemd:
+        name: vault
         state: started
-        enabled: yes
-        masked: no
-    - name: ensure nginx is running
-      service:
-        name: nginx
+        enabled: true
+
+    - name: Enable Wazuh manager service
+      ansible.builtin.systemd:
+        name: wazuh-manager
         state: started
-    - name: Create index.html
-      copy:
-        dest: /var/www/html/index.html
-        content: "<html><body><h1>Welcome to IT662 Assignment Project!</h1></body></html>"
-        owner: www-data
-        group: www-data
-        mode: '0644'
+        enabled: true
+
+- name: Install Wazuh agents on non-management servers
+  hosts: agents
+  gather_facts: true
+  tasks:
+    - name: Add Wazuh archive keyring
+      ansible.builtin.shell: |
+        set -eu
+        curl -fsSL https://packages.wazuh.com/key/GPG-KEY-WAZUH | gpg --dearmor -o /usr/share/keyrings/wazuh.gpg
+      args:
+        creates: /usr/share/keyrings/wazuh.gpg
+
+    - name: Add Wazuh APT repository
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list.d/wazuh.list
+        mode: "0644"
+        content: |
+          deb [signed-by=/usr/share/keyrings/wazuh.gpg] https://packages.wazuh.com/4.x/apt/ stable main
+
+    - name: Install Wazuh agent
+      ansible.builtin.apt:
+        name: wazuh-agent
+        state: present
+        update_cache: true
+      register: wazuh_agent_pkg
+      retries: 5
+      delay: 15
+      until: wazuh_agent_pkg is succeeded
+
+    - name: Point agent to Wazuh manager
+      ansible.builtin.replace:
+        path: /var/ossec/etc/ossec.conf
+        regexp: "<address>.*</address>"
+        replace: "<address>{{ wazuh_manager_ip }}</address>"
+
+    - name: Enable Wazuh agent service
+      ansible.builtin.systemd:
+        name: wazuh-agent
+        state: started
+        enabled: true
+
+- name: Restrict bastion administration path
+  hosts: bastion
+  gather_facts: true
+  tasks:
+    - name: Reset bastion UFW to a default-deny baseline
+      ansible.builtin.shell: |
+        set -eu
+        yes | ufw reset
+      changed_when: true
+
+    - name: Set bastion default deny incoming
+      ansible.builtin.command: ufw default deny incoming
+      changed_when: true
+
+    - name: Set bastion default allow outgoing
+      ansible.builtin.command: ufw default allow outgoing
+      changed_when: true
+
+    - name: Allow SSH to bastion only from firewall bastion-ext address
+      ansible.builtin.command: ufw allow from {{ firewall_bastion_ext_ip }} to any port 22 proto tcp
+      changed_when: true
+
+    - name: Enable bastion UFW
+      ansible.builtin.command: ufw --force enable
+      changed_when: true
+
+- name: Configure server-level access controls
+  hosts: web:app:db:management
+  gather_facts: true
+  tasks:
+    - name: Reset UFW to a default-deny baseline
+      ansible.builtin.shell: |
+        set -eu
+        yes | ufw reset
+      changed_when: true
+
+    - name: Set default deny incoming
+      ansible.builtin.command: ufw default deny incoming
+      changed_when: true
+
+    - name: Set default allow outgoing
+      ansible.builtin.command: ufw default allow outgoing
+      changed_when: true
+
+    - name: Allow SSH from bastion to web
+      ansible.builtin.command: ufw allow from {{ bastion_internal_ip }} to any port 22 proto tcp
+      when: "'web' in group_names"
+      changed_when: true
+
+    - name: Allow HTTP to web from external networks
+      ansible.builtin.command: ufw allow 80/tcp
+      when: "'web' in group_names"
+      changed_when: true
+
+    - name: Allow SSH from bastion to app
+      ansible.builtin.command: ufw allow from {{ bastion_internal_ip }} to any port 22 proto tcp
+      when: "'app' in group_names"
+      changed_when: true
+
+    - name: Allow app traffic from web internal IP
+      ansible.builtin.command: ufw allow from {{ web_internal_ip }} to any port {{ app_port }} proto tcp
+      when: "'app' in group_names"
+      changed_when: true
+
+    - name: Allow SSH from bastion to db
+      ansible.builtin.command: ufw allow from {{ bastion_internal_ip }} to any port 22 proto tcp
+      when: "'db' in group_names"
+      changed_when: true
+
+    - name: Allow MySQL from app server only
+      ansible.builtin.command: ufw allow from {{ app_ip }} to any port 3306 proto tcp
+      when: "'db' in group_names"
+      changed_when: true
+
+    - name: Allow SSH from bastion to management
+      ansible.builtin.command: ufw allow from {{ bastion_internal_ip }} to any port 22 proto tcp
+      when: "'management' in group_names"
+      changed_when: true
+
+    - name: Enable UFW
+      ansible.builtin.command: ufw --force enable
+      changed_when: true
