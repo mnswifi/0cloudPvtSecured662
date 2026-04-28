@@ -48,7 +48,7 @@ locals {
     }
 
     management = {
-      memory    = 2048
+      memory    = 4096
       vcpu      = 2
       disk_size = 40
       interfaces = [
