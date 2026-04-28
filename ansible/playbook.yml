@@ -91,6 +91,155 @@
       delay: 10
       until: linux_prereqs is succeeded
 
+- name: Configure app server runtime and systemd service
+  hosts: app
+  gather_facts: true
+  tasks:
+    - name: Install Node.js runtime
+      ansible.builtin.apt:
+        name: nodejs
+        state: present
+        update_cache: true
+
+    - name: Deploy demo app source
+      ansible.builtin.copy:
+        dest: /home/ubuntu/server.js
+        owner: ubuntu
+        group: ubuntu
+        mode: "0644"
+        content: |
+          const http = require('http');
+          const hostname = '0.0.0.0';
+          const port = 3000;
+
+          const server = http.createServer((req, res) => {
+            res.writeHead(200, { 'Content-Type': 'text/plain' });
+            res.end('Hello from the internal app server behind the web reverse proxy.\n');
+          });
+
+          server.listen(port, hostname, () => {
+            console.log('App server listening on http://' + hostname + ':' + port);
+          });
+
+    - name: Deploy app systemd unit
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/app.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Demo Node.js app service
+          After=network.target
+
+          [Service]
+          ExecStart=/usr/bin/nodejs /home/ubuntu/server.js
+          Restart=always
+          User=ubuntu
+          Group=ubuntu
+          Environment=NODE_ENV=production
+          WorkingDirectory=/home/ubuntu
+
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: Enable and start app service
+      ansible.builtin.systemd:
+        name: app.service
+        daemon_reload: true
+        enabled: true
+        state: restarted
+
+- name: Configure web reverse proxy
+  hosts: web
+  gather_facts: true
+  tasks:
+    - name: Install NGINX
+      ansible.builtin.apt:
+        name: nginx
+        state: present
+        update_cache: true
+
+    - name: Deploy NGINX default reverse proxy site
+      ansible.builtin.copy:
+        dest: /etc/nginx/sites-available/default
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          server {
+              listen 80 default_server;
+              listen [::]:80 default_server;
+              server_name _;
+
+              location / {
+                  proxy_pass http://{{ app_ip }}:{{ app_port }};
+                  proxy_http_version 1.1;
+                  proxy_set_header Host $host;
+                  proxy_set_header X-Real-IP $remote_addr;
+                  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                  proxy_set_header X-Forwarded-Proto $scheme;
+                  proxy_set_header Connection "";
+              }
+          }
+
+    - name: Validate NGINX config
+      ansible.builtin.command: nginx -t
+      changed_when: false
+
+    - name: Enable and start NGINX
+      ansible.builtin.systemd:
+        name: nginx
+        enabled: true
+        state: restarted
+
+- name: Configure database server runtime
+  hosts: db
+  gather_facts: true
+  tasks:
+    - name: Ensure 1G swap exists and is enabled (helps MySQL install on small VM)
+      ansible.builtin.shell: |
+        set -eu
+        if ! swapon --show | awk '{print $1}' | grep -q '^/swapfile$'; then
+          if [ ! -f /swapfile ]; then
+            fallocate -l 1G /swapfile
+            chmod 600 /swapfile
+            mkswap /swapfile
+          fi
+          swapon /swapfile
+        fi
+      changed_when: true
+
+    - name: Persist swap in fstab
+      ansible.builtin.lineinfile:
+        path: /etc/fstab
+        line: /swapfile none swap sw 0 0
+        state: present
+
+    - name: Recover any interrupted package configuration
+      ansible.builtin.command: dpkg --configure -a
+      changed_when: false
+
+    - name: Fix broken package dependencies if present
+      ansible.builtin.command: apt-get -f install -y
+      changed_when: false
+
+    - name: Install MySQL server
+      ansible.builtin.apt:
+        name: mysql-server
+        state: present
+        update_cache: true
+      register: mysql_pkg
+      retries: 3
+      delay: 20
+      until: mysql_pkg is succeeded
+
+    - name: Ensure MySQL service is enabled and running
+      ansible.builtin.systemd:
+        name: mysql
+        enabled: true
+        state: started
+
 - name: Configure management server with Wazuh manager
   hosts: management
   gather_facts: true
@@ -109,10 +258,12 @@
         content: |
           deb [signed-by=/usr/share/keyrings/wazuh.gpg] https://packages.wazuh.com/4.x/apt/ stable main
 
-    - name: Install Wazuh manager
+    - name: Install Wazuh manager, indexer, and dashboard
       ansible.builtin.apt:
         name:
+          - wazuh-indexer
           - wazuh-manager
+          - wazuh-dashboard
         state: present
         update_cache: true
       register: management_packages
@@ -120,10 +271,134 @@
       delay: 15
       until: management_packages is succeeded
 
+    - name: Increase mmap limit for Wazuh indexer
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/99-wazuh-indexer.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          vm.max_map_count=262144
+
+    - name: Apply mmap limit immediately for Wazuh indexer
+      ansible.builtin.command: sysctl -w vm.max_map_count=262144
+      changed_when: true
+
+    - name: Configure Wazuh indexer as a single-node backend
+      ansible.builtin.copy:
+        dest: /etc/wazuh-indexer/opensearch.yml
+        owner: root
+        group: wazuh-indexer
+        mode: "0640"
+        content: |
+          cluster.name: wazuh-cluster
+          node.name: node-1
+          path.data: /var/lib/wazuh-indexer
+          path.logs: /var/log/wazuh-indexer
+          network.host: 127.0.0.1
+          discovery.type: single-node
+          plugins.security.disabled: true
+
+    - name: Extend Wazuh indexer startup timeout
+      ansible.builtin.file:
+        path: /etc/systemd/system/wazuh-indexer.service.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Configure Wazuh indexer systemd override
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/wazuh-indexer.service.d/override.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Service]
+          TimeoutStartSec=600
+
+    - name: Enable and start Wazuh indexer
+      ansible.builtin.systemd:
+        name: wazuh-indexer
+        daemon_reload: true
+        enabled: true
+        state: started
+
     - name: Enable Wazuh manager service
       ansible.builtin.systemd:
         name: wazuh-manager
         state: started
+        enabled: true
+
+    - name: Ensure Wazuh dashboard cert directory exists
+      ansible.builtin.file:
+        path: /etc/wazuh-dashboard/certs
+        state: directory
+        owner: root
+        group: wazuh-dashboard
+        mode: "0750"
+
+    - name: Generate self-signed TLS certificate for Wazuh dashboard
+      ansible.builtin.command: >-
+        openssl req -x509 -nodes -newkey rsa:2048
+        -keyout /etc/wazuh-dashboard/certs/dashboard-key.pem
+        -out /etc/wazuh-dashboard/certs/dashboard.pem
+        -days 3650
+        -subj /CN={{ inventory_hostname }}
+      args:
+        creates: /etc/wazuh-dashboard/certs/dashboard.pem
+
+    - name: Ensure dashboard key permissions
+      ansible.builtin.file:
+        path: /etc/wazuh-dashboard/certs/dashboard-key.pem
+        owner: root
+        group: wazuh-dashboard
+        mode: "0640"
+
+    - name: Ensure dashboard cert permissions
+      ansible.builtin.file:
+        path: /etc/wazuh-dashboard/certs/dashboard.pem
+        owner: root
+        group: wazuh-dashboard
+        mode: "0644"
+
+    - name: Provide root CA for dashboard OpenSearch trust chain
+      ansible.builtin.copy:
+        src: /etc/wazuh-dashboard/certs/dashboard.pem
+        dest: /etc/wazuh-dashboard/certs/root-ca.pem
+        remote_src: true
+        owner: root
+        group: wazuh-dashboard
+        mode: "0644"
+
+    - name: Point Wazuh dashboard at local indexer over HTTP
+      ansible.builtin.lineinfile:
+        path: /etc/wazuh-dashboard/opensearch_dashboards.yml
+        regexp: '^opensearch\.hosts:.*$'
+        line: 'opensearch.hosts: http://localhost:9200'
+
+    - name: Disable dashboard TLS verification for the local HTTP indexer backend
+      ansible.builtin.lineinfile:
+        path: /etc/wazuh-dashboard/opensearch_dashboards.yml
+        regexp: '^opensearch\.ssl\.verificationMode:.*$'
+        line: '#opensearch.ssl.verificationMode: certificate'
+
+    - name: Disable dashboard backend CA reference for the local HTTP indexer backend
+      ansible.builtin.lineinfile:
+        path: /etc/wazuh-dashboard/opensearch_dashboards.yml
+        regexp: '^opensearch\.ssl\.certificateAuthorities:.*$'
+        line: '#opensearch.ssl.certificateAuthorities: ["/etc/wazuh-dashboard/certs/root-ca.pem"]'
+
+    - name: Wait for local indexer to accept connections
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 9200
+        timeout: 180
+
+    - name: Enable Wazuh dashboard service
+      ansible.builtin.systemd:
+        name: wazuh-dashboard
+        state: restarted
         enabled: true
 
 - name: Install Wazuh agents on non-management servers
@@ -171,9 +446,11 @@
   gather_facts: true
   tasks:
     - name: Reset bastion UFW to a default-deny baseline
-      ansible.builtin.shell: |
-        set -eu
-        yes | ufw reset
+      ansible.builtin.command: ufw --force reset
+      register: bastion_ufw_reset
+      retries: 10
+      delay: 5
+      until: bastion_ufw_reset is succeeded
       changed_when: true
 
     - name: Set bastion default deny incoming
@@ -197,9 +474,11 @@
   gather_facts: true
   tasks:
     - name: Reset UFW to a default-deny baseline
-      ansible.builtin.shell: |
-        set -eu
-        yes | ufw reset
+      ansible.builtin.command: ufw --force reset
+      register: host_ufw_reset
+      retries: 10
+      delay: 5
+      until: host_ufw_reset is succeeded
       changed_when: true
 
     - name: Set default deny incoming
@@ -230,6 +509,11 @@
       when: "'app' in group_names"
       changed_when: true
 
+    - name: Allow app traffic from WAN admin CIDR for published firewall port
+      ansible.builtin.command: ufw allow from {{ firewall_wan_admin_cidr }} to any port {{ app_port }} proto tcp
+      when: "'app' in group_names"
+      changed_when: true
+
     - name: Allow SSH from bastion to db
       ansible.builtin.command: ufw allow from {{ bastion_internal_ip }} to any port 22 proto tcp
       when: "'db' in group_names"
@@ -242,6 +526,11 @@
 
     - name: Allow SSH from bastion to management
       ansible.builtin.command: ufw allow from {{ bastion_internal_ip }} to any port 22 proto tcp
+      when: "'management' in group_names"
+      changed_when: true
+
+    - name: Allow Wazuh dashboard from WAN admin CIDR
+      ansible.builtin.command: ufw allow from {{ firewall_wan_admin_cidr }} to any port {{ wazuh_dashboard_internal_port }} proto tcp
       when: "'management' in group_names"
       changed_when: true
 

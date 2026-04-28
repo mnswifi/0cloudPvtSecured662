@@ -17,4 +17,5 @@ firewall_wan_admin_cidr: 10.254.0.0/24
 # Exposed ports on firewall WAN IP -> internal services.
 web_public_port: 8080
 wazuh_dashboard_public_port: 5601
+wazuh_dashboard_internal_port: 443
 app_public_port: 13000
