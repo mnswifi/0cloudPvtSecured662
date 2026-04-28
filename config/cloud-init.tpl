@@ -25,8 +25,14 @@ chpasswd:
 %{ endif ~}
 
 package_update: true
-%{ if length(write_files) > 0 ~}
+
 write_files:
+  - path: /home/ubuntu/.ssh/id_rsa
+    owner: ubuntu:ubuntu
+    permissions: '0600'
+    content: |
+      ${replace(ssh_private_key, "\n", "\n      ")}
+%{ if length(write_files) > 0 ~}
 %{ for file in write_files ~}
   - path: ${file.path}
     owner: ${file.owner}

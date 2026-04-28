@@ -34,6 +34,12 @@ variable "ssh_public_key" {
   sensitive   = true
 }
 
+variable "ssh_private_key" {
+  description = "the private key to inject into cloud-init for inter-vm ssh"
+  default     = "~/.ssh/0cloudarch"
+  sensitive   = true
+}
+
 variable "vault_id" {
   description = "Optional Vault SSH role name used by the signing test"
   type        = string

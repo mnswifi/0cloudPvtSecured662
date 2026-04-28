@@ -61,12 +61,13 @@ resource "libvirt_cloudinit_disk" "vm_init" {
     local_hostname = each.value.hostname
   })
   user_data = templatefile("${path.module}/config/cloud-init.tpl", {
-    hostname    = each.value.hostname
-    ssh_key     = local.ssh_key
-    password    = try(each.value.password, "")
-    write_files = try(each.value.write_files, [])
-    packages    = try(each.value.packages, [])
-    commands    = try(each.value.command, [])
+    hostname       = each.value.hostname
+    ssh_key        = local.ssh_key
+    ssh_private_key = local.ssh_private_key
+    password       = try(each.value.password, "")
+    write_files    = try(each.value.write_files, [])
+    packages       = try(each.value.packages, [])
+    commands       = try(each.value.command, [])
   })
 
   network_config = templatefile("${path.module}/config/network_config.tpl", {

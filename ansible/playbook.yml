@@ -91,24 +91,10 @@
       delay: 10
       until: linux_prereqs is succeeded
 
-- name: Configure management server with Vault and Wazuh manager
+- name: Configure management server with Wazuh manager
   hosts: management
   gather_facts: true
   tasks:
-    - name: Add HashiCorp archive keyring
-      ansible.builtin.shell: |
-        set -eu
-        curl -fsSL https://apt.releases.hashicorp.com/gpg | gpg --dearmor -o /usr/share/keyrings/hashicorp-archive-keyring.gpg
-      args:
-        creates: /usr/share/keyrings/hashicorp-archive-keyring.gpg
-
-    - name: Add HashiCorp APT repository
-      ansible.builtin.copy:
-        dest: /etc/apt/sources.list.d/hashicorp.list
-        mode: "0644"
-        content: |
-          deb [arch=amd64 signed-by=/usr/share/keyrings/hashicorp-archive-keyring.gpg] https://apt.releases.hashicorp.com {{ ansible_distribution_release }} main
-
     - name: Add Wazuh archive keyring
       ansible.builtin.shell: |
         set -eu
@@ -123,10 +109,9 @@
         content: |
           deb [signed-by=/usr/share/keyrings/wazuh.gpg] https://packages.wazuh.com/4.x/apt/ stable main
 
-    - name: Install Vault and Wazuh manager
+    - name: Install Wazuh manager
       ansible.builtin.apt:
         name:
-          - vault
           - wazuh-manager
         state: present
         update_cache: true
@@ -134,12 +119,6 @@
       retries: 5
       delay: 15
       until: management_packages is succeeded
-
-    - name: Enable Vault service
-      ansible.builtin.systemd:
-        name: vault
-        state: started
-        enabled: true
 
     - name: Enable Wazuh manager service
       ansible.builtin.systemd:

@@ -12,7 +12,7 @@ locals {
 
   vms = {
     firewall = {
-      memory    = 1024
+      memory    = 512
       vcpu      = 1
       disk_size = 10
       interfaces = [
@@ -28,7 +28,7 @@ locals {
     }
 
     bastion = {
-      memory    = 1024
+      memory    = 512
       vcpu      = 1
       disk_size = 12
       interfaces = [
@@ -38,7 +38,7 @@ locals {
     }
 
     web = {
-      memory    = 1536
+      memory    = 512
       vcpu      = 1
       disk_size = 16
       interfaces = [
@@ -48,7 +48,7 @@ locals {
     }
 
     management = {
-      memory    = 3072
+      memory    = 2048
       vcpu      = 2
       disk_size = 40
       interfaces = [
@@ -57,8 +57,8 @@ locals {
     }
 
     app = {
-      memory    = 2048
-      vcpu      = 2
+      memory    = 512
+      vcpu      = 1
       disk_size = 20
       interfaces = [
         { name = "ens3", network = "app", ip = "192.168.15.2", gateway = "192.168.15.254" }
@@ -66,9 +66,9 @@ locals {
     }
 
     db = {
-      memory    = 2048
-      vcpu      = 2
-      disk_size = 50
+      memory    = 512
+      vcpu      = 1
+      disk_size = 20
       interfaces = [
         { name = "ens3", network = "db", ip = "192.168.16.2", gateway = "192.168.16.254" }
       ]
@@ -199,4 +199,5 @@ locals {
   }
 
   ssh_key = file(pathexpand(var.ssh_public_key))
+  ssh_private_key = file(pathexpand(var.ssh_private_key))
 }
