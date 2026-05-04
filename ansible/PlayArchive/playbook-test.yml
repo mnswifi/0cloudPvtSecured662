@@ -1,0 +1,379 @@
+- name: Configure dedicated firewall router VM
+  hosts: firewall
+  gather_facts: true
+  pre_tasks:
+    - name: Wait for DNS resolution on the firewall WAN path
+      ansible.builtin.command: getent hosts archive.ubuntu.com
+      register: firewall_dns_check
+      changed_when: false
+      retries: 12
+      delay: 5
+      until: firewall_dns_check.rc == 0
+
+    - name: Wait for outbound HTTP access on the firewall WAN path
+      ansible.builtin.command: python3 -c "import urllib.request; urllib.request.urlopen('http://archive.ubuntu.com', timeout=10)"
+      register: firewall_http_check
+      changed_when: false
+      retries: 12
+      delay: 5
+      until: firewall_http_check.rc == 0
+  tasks:
+    - name: Enable IPv4 forwarding immediately
+      ansible.builtin.command: sysctl -w net.ipv4.ip_forward=1
+      changed_when: true
+
+    - name: Persist IPv4 forwarding in sysctl config
+      ansible.builtin.lineinfile:
+        path: /etc/sysctl.conf
+        regexp: '^#?net\.ipv4\.ip_forward\s*=.*$'
+        line: net.ipv4.ip_forward=1
+
+    - name: Install firewall persistence/tooling package (best effort)
+      block:
+        - name: Try to install iptables-persistent
+          ansible.builtin.apt:
+            name: iptables-persistent
+            state: present
+            update_cache: true
+          register: firewall_iptables_pkg
+          retries: 3
+          delay: 10
+          until: firewall_iptables_pkg is succeeded
+      rescue:
+        - name: Fallback to base iptables package when persistence package is unavailable
+          ansible.builtin.apt:
+            name: iptables
+            state: present
+            update_cache: true
+
+        - name: Ensure iptables rules directory exists
+          ansible.builtin.file:
+            path: /etc/iptables
+            state: directory
+            owner: root
+            group: root
+            mode: "0755"
+
+    - name: Deploy firewall forwarding rules
+      ansible.builtin.template:
+        src: templates/firewall.rules.v4.j2
+        dest: /etc/iptables/rules.v4
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Apply firewall rules
+      ansible.builtin.command: iptables-restore /etc/iptables/rules.v4
+      changed_when: true
+
+- name: Base packages on all Linux servers
+  hosts: linux
+  gather_facts: true
+  pre_tasks:
+    - name: Point the default routed interface at the firewall DNS path
+      ansible.builtin.shell: |
+        set -eu
+        resolvectl dns {{ ansible_default_ipv4.interface }} 10.254.0.1
+        resolvectl domain {{ ansible_default_ipv4.interface }} ~.
+      changed_when: true
+  tasks:
+    - name: Install common prerequisites
+      ansible.builtin.apt:
+        name:
+          - ca-certificates
+          - curl
+          - gpg
+          - ufw
+        state: present
+        update_cache: true
+      register: linux_prereqs
+      retries: 5
+      delay: 10
+      until: linux_prereqs is succeeded
+
+- name: Configure app server runtime and systemd service
+  hosts: app
+  gather_facts: true
+  tasks:
+    - name: Install Node.js runtime
+      ansible.builtin.apt:
+        name: nodejs
+        state: present
+        update_cache: true
+
+    - name: Deploy demo app source
+      ansible.builtin.copy:
+        dest: /home/ubuntu/server.js
+        owner: ubuntu
+        group: ubuntu
+        mode: "0644"
+        content: |
+          const http = require('http');
+          const hostname = '0.0.0.0';
+          const port = 3000;
+
+          const server = http.createServer((req, res) => {
+            res.writeHead(200, { 'Content-Type': 'text/plain' });
+            res.end('Hello from the internal app server behind the web reverse proxy.\n');
+          });
+
+          server.listen(port, hostname, () => {
+            console.log('App server listening on http://' + hostname + ':' + port);
+          });
+
+    - name: Deploy app systemd unit
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/app.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Demo Node.js app service
+          After=network.target
+
+          [Service]
+          ExecStart=/usr/bin/nodejs /home/ubuntu/server.js
+          Restart=always
+          User=ubuntu
+          Group=ubuntu
+          Environment=NODE_ENV=production
+          WorkingDirectory=/home/ubuntu
+
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: Enable and start app service
+      ansible.builtin.systemd:
+        name: app.service
+        daemon_reload: true
+        enabled: true
+        state: restarted
+
+- name: Configure web reverse proxy
+  hosts: web
+  gather_facts: true
+  tasks:
+    - name: Install NGINX
+      ansible.builtin.apt:
+        name: nginx
+        state: present
+        update_cache: true
+
+    - name: Deploy NGINX default reverse proxy site
+      ansible.builtin.copy:
+        dest: /etc/nginx/sites-available/default
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          server {
+              listen 80 default_server;
+              listen [::]:80 default_server;
+              server_name _;
+
+              location / {
+                  proxy_pass http://{{ app_ip }}:{{ app_port }};
+                  proxy_http_version 1.1;
+                  proxy_set_header Host $host;
+                  proxy_set_header X-Real-IP $remote_addr;
+                  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                  proxy_set_header X-Forwarded-Proto $scheme;
+                  proxy_set_header Connection "";
+              }
+          }
+
+    - name: Validate NGINX config
+      ansible.builtin.command: nginx -t
+      changed_when: false
+
+    - name: Enable and start NGINX
+      ansible.builtin.systemd:
+        name: nginx
+        enabled: true
+        state: restarted
+
+- name: Configure database server runtime
+  hosts: db
+  gather_facts: true
+  tasks:
+    - name: Ensure 1G swap exists and is enabled (helps MySQL install on small VM)
+      ansible.builtin.shell: |
+        set -eu
+        if ! swapon --show | awk '{print $1}' | grep -q '^/swapfile$'; then
+          if [ ! -f /swapfile ]; then
+            fallocate -l 1G /swapfile
+            chmod 600 /swapfile
+            mkswap /swapfile
+          fi
+          swapon /swapfile
+        fi
+      changed_when: true
+
+    - name: Persist swap in fstab
+      ansible.builtin.lineinfile:
+        path: /etc/fstab
+        line: /swapfile none swap sw 0 0
+        state: present
+
+    - name: Recover any interrupted package configuration
+      ansible.builtin.command: dpkg --configure -a
+      changed_when: false
+
+    - name: Fix broken package dependencies if present
+      ansible.builtin.command: apt-get -f install -y
+      changed_when: false
+
+    - name: Install MySQL server
+      ansible.builtin.apt:
+        name: mysql-server
+        state: present
+        update_cache: true
+      register: mysql_pkg
+      retries: 3
+      delay: 20
+      until: mysql_pkg is succeeded
+
+    - name: Ensure MySQL service is enabled and running
+      ansible.builtin.systemd:
+        name: mysql
+        enabled: true
+        state: started
+
+
+- name: Install Wazuh agents on non-management servers
+  hosts: agents
+  gather_facts: true
+  tasks:
+    - name: Add Wazuh archive keyring
+      ansible.builtin.shell: |
+        set -eu
+        curl -fsSL https://packages.wazuh.com/key/GPG-KEY-WAZUH | gpg --dearmor -o /usr/share/keyrings/wazuh.gpg
+      args:
+        creates: /usr/share/keyrings/wazuh.gpg
+
+    - name: Add Wazuh APT repository
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list.d/wazuh.list
+        mode: "0644"
+        content: |
+          deb [signed-by=/usr/share/keyrings/wazuh.gpg] https://packages.wazuh.com/4.x/apt/ stable main
+
+    - name: Install Wazuh agent
+      ansible.builtin.apt:
+        name: wazuh-agent
+        state: present
+        update_cache: true
+      register: wazuh_agent_pkg
+      retries: 5
+      delay: 15
+      until: wazuh_agent_pkg is succeeded
+
+    - name: Point agent to Wazuh manager
+      ansible.builtin.replace:
+        path: /var/ossec/etc/ossec.conf
+        regexp: "<address>.*</address>"
+        replace: "<address>{{ wazuh_manager_ip }}</address>"
+
+    - name: Enable Wazuh agent service
+      ansible.builtin.systemd:
+        name: wazuh-agent
+        state: started
+        enabled: true
+
+- name: Restrict bastion administration path
+  hosts: bastion
+  gather_facts: true
+  tasks:
+    - name: Reset bastion UFW to a default-deny baseline
+      ansible.builtin.command: ufw --force reset
+      register: bastion_ufw_reset
+      retries: 10
+      delay: 5
+      until: bastion_ufw_reset is succeeded
+      changed_when: true
+
+    - name: Set bastion default deny incoming
+      ansible.builtin.command: ufw default deny incoming
+      changed_when: true
+
+    - name: Set bastion default allow outgoing
+      ansible.builtin.command: ufw default allow outgoing
+      changed_when: true
+
+    - name: Allow SSH to bastion only from firewall bastion-ext address
+      ansible.builtin.command: ufw allow from {{ firewall_bastion_ext_ip }} to any port 22 proto tcp
+      changed_when: true
+
+    - name: Enable bastion UFW
+      ansible.builtin.command: ufw --force enable
+      changed_when: true
+
+- name: Configure server-level access controls
+  hosts: web:app:db:management
+  gather_facts: true
+  tasks:
+    - name: Reset UFW to a default-deny baseline
+      ansible.builtin.command: ufw --force reset
+      register: host_ufw_reset
+      retries: 10
+      delay: 5
+      until: host_ufw_reset is succeeded
+      changed_when: true
+
+    - name: Set default deny incoming
+      ansible.builtin.command: ufw default deny incoming
+      changed_when: true
+
+    - name: Set default allow outgoing
+      ansible.builtin.command: ufw default allow outgoing
+      changed_when: true
+
+    - name: Allow SSH from bastion to web
+      ansible.builtin.command: ufw allow from {{ bastion_internal_ip }} to any port 22 proto tcp
+      when: "'web' in group_names"
+      changed_when: true
+
+    - name: Allow HTTP to web from external networks
+      ansible.builtin.command: ufw allow 80/tcp
+      when: "'web' in group_names"
+      changed_when: true
+
+    - name: Allow SSH from bastion to app
+      ansible.builtin.command: ufw allow from {{ bastion_internal_ip }} to any port 22 proto tcp
+      when: "'app' in group_names"
+      changed_when: true
+
+    - name: Allow app traffic from web internal IP
+      ansible.builtin.command: ufw allow from {{ web_internal_ip }} to any port {{ app_port }} proto tcp
+      when: "'app' in group_names"
+      changed_when: true
+
+    - name: Allow app traffic from WAN admin CIDR for published firewall port
+      ansible.builtin.command: ufw allow from {{ firewall_wan_admin_cidr }} to any port {{ app_port }} proto tcp
+      when: "'app' in group_names"
+      changed_when: true
+
+    - name: Allow SSH from bastion to db
+      ansible.builtin.command: ufw allow from {{ bastion_internal_ip }} to any port 22 proto tcp
+      when: "'db' in group_names"
+      changed_when: true
+
+    - name: Allow MySQL from app server only
+      ansible.builtin.command: ufw allow from {{ app_ip }} to any port 3306 proto tcp
+      when: "'db' in group_names"
+      changed_when: true
+
+    - name: Allow SSH from bastion to management
+      ansible.builtin.command: ufw allow from {{ bastion_internal_ip }} to any port 22 proto tcp
+      when: "'management' in group_names"
+      changed_when: true
+
+    - name: Allow Wazuh dashboard from WAN admin CIDR
+      ansible.builtin.command: ufw allow from {{ firewall_wan_admin_cidr }} to any port {{ wazuh_dashboard_internal_port }} proto tcp
+      when: "'management' in group_names"
+      changed_when: true
+
+    - name: Enable UFW
+      ansible.builtin.command: ufw --force enable
+      changed_when: true

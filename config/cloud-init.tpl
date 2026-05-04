@@ -52,9 +52,13 @@ packages:
 %{ endfor ~}
 %{ endif ~}
 
-%{ if length(commands) > 0 ~}
 runcmd:
+  - [ sh, -c, "chown -R ubuntu:ubuntu /home/ubuntu" ]
+%{ if length(commands) > 0 ~}
 %{ for cmd in commands ~}
   - ${jsonencode(cmd)}
 %{ endfor ~}
 %{ endif ~}
+
+
+

@@ -86,6 +86,7 @@
           - ufw
         state: present
         update_cache: true
+
       register: linux_prereqs
       retries: 5
       delay: 10
@@ -240,51 +241,104 @@
         enabled: true
         state: started
 
-- name: Configure management server with Wazuh manager
+- name: Deploy Wazuh Single-Node (Manager + Indexer + Dashboard)
   hosts: management
-  gather_facts: true
+  become: true
+  vars:
+    indexer_admin_password: "SecretPassword123"
+    wazuh_manager_ip: "127.0.0.1"
+    wazuh_version: "4.9.0"
+
+  pre_tasks:
+    - name: Update apt cache
+      ansible.builtin.apt:
+        update_cache: yes
+        cache_valid_time: 3600
+
   tasks:
-    - name: Add Wazuh archive keyring
+    # ------------------------------------------------------------------
+    # 1. Add Wazuh repository & GPG key
+    # ------------------------------------------------------------------
+    - name: Add Wazuh archive keyring and repository
       ansible.builtin.shell: |
         set -eu
-        curl -fsSL https://packages.wazuh.com/key/GPG-KEY-WAZUH | gpg --dearmor -o /usr/share/keyrings/wazuh.gpg
+        rm -f /usr/share/keyrings/wazuh.gpg
+        curl -s https://packages.wazuh.com/key/GPG-KEY-WAZUH | gpg --no-default-keyring --keyring gnupg-ring:/usr/share/keyrings/wazuh.gpg --import && chmod 644 /usr/share/keyrings/wazuh.gpg
+        echo "deb [signed-by=/usr/share/keyrings/wazuh.gpg] https://packages.wazuh.com/4.x/apt/ stable main" | tee /etc/apt/sources.list.d/wazuh.list
       args:
-        creates: /usr/share/keyrings/wazuh.gpg
+        executable: /bin/bash
 
-    - name: Add Wazuh APT repository
-      ansible.builtin.copy:
-        dest: /etc/apt/sources.list.d/wazuh.list
-        mode: "0644"
-        content: |
-          deb [signed-by=/usr/share/keyrings/wazuh.gpg] https://packages.wazuh.com/4.x/apt/ stable main
-
-    - name: Install Wazuh manager, indexer, and dashboard
+    # ------------------------------------------------------------------
+    # 2. Install Wazuh components
+    # ------------------------------------------------------------------
+    - name: Install Wazuh components
       ansible.builtin.apt:
         name:
           - wazuh-indexer
           - wazuh-manager
           - wazuh-dashboard
         state: present
-        update_cache: true
-      register: management_packages
-      retries: 5
-      delay: 15
-      until: management_packages is succeeded
+        update_cache: false
+        force_apt_get: true
 
-    - name: Increase mmap limit for Wazuh indexer
-      ansible.builtin.copy:
-        dest: /etc/sysctl.d/99-wazuh-indexer.conf
-        owner: root
-        group: root
-        mode: "0644"
-        content: |
-          vm.max_map_count=262144
-
-    - name: Apply mmap limit immediately for Wazuh indexer
-      ansible.builtin.command: sysctl -w vm.max_map_count=262144
+    # ------------------------------------------------------------------
+    # 3. System tuning for Indexer (mmap)
+    # ------------------------------------------------------------------
+    - name: Increase mmap limit for Indexer
+      ansible.builtin.shell: |
+        echo "vm.max_map_count=262144" > /etc/sysctl.d/99-wazuh-indexer.conf
+        sysctl -p /etc/sysctl.d/99-wazuh-indexer.conf
       changed_when: true
 
-    - name: Configure Wazuh indexer as a single-node backend
+    # ------------------------------------------------------------------
+    # 4. Create certificate directories
+    # ------------------------------------------------------------------
+    - name: Create certificate directories
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: "{{ item.owner }}"
+        group: "{{ item.group }}"
+        mode: "0750"
+      loop:
+        - { path: '/etc/wazuh-indexer/certs', owner: 'wazuh-indexer', group: 'wazuh-indexer' }
+        - { path: '/etc/wazuh-dashboard/certs', owner: 'wazuh-dashboard', group: 'wazuh-dashboard' }
+
+    # ------------------------------------------------------------------
+    # 5. Generate TLS certificates (CA + Indexer + Dashboard)
+    # ------------------------------------------------------------------
+    - name: Generate TLS Certificates
+      ansible.builtin.shell: |
+        set -e
+        mkdir -p /tmp/certs
+        cd /tmp/certs
+
+        # CA
+        openssl req -x509 -new -nodes -newkey rsa:2048 -keyout root-ca.key -out root-ca.pem -days 3650 -subj "/C=US/L=California/O=Wazuh/CN=Wazuh-CA"
+
+        # Indexer
+        openssl req -new -nodes -newkey rsa:2048 -keyout indexer-key.pem -out indexer.csr -subj "/C=US/L=California/O=Wazuh/OU=Wazuh/CN=node-1"
+        openssl x509 -req -in indexer.csr -CA root-ca.pem -CAkey root-ca.key -CAcreateserial -out indexer.pem -days 365
+
+        # Dashboard
+        openssl req -new -nodes -newkey rsa:2048 -keyout dashboard-key.pem -out dashboard.csr -subj "/C=US/L=California/O=Wazuh/OU=Wazuh/CN=dashboard"
+        openssl x509 -req -in dashboard.csr -CA root-ca.pem -CAkey root-ca.key -CAcreateserial -out dashboard.pem -days 365
+
+        # Copy to target dirs
+        cp root-ca.pem /etc/wazuh-indexer/certs/
+        cp indexer.pem /etc/wazuh-indexer/certs/
+        cp indexer-key.pem /etc/wazuh-indexer/certs/
+        cp root-ca.pem /etc/wazuh-dashboard/certs/
+        cp dashboard.pem /etc/wazuh-dashboard/certs/
+        cp dashboard-key.pem /etc/wazuh-dashboard/certs/
+      args:
+        chdir: /tmp
+      changed_when: true
+
+    # ------------------------------------------------------------------
+    # 6. Configure Indexer (Security Enabled + SSL)
+    # ------------------------------------------------------------------
+    - name: Configure Indexer (opensearch.yml)
       ansible.builtin.copy:
         dest: /etc/wazuh-indexer/opensearch.yml
         owner: root
@@ -295,150 +349,287 @@
           node.name: node-1
           path.data: /var/lib/wazuh-indexer
           path.logs: /var/log/wazuh-indexer
-          network.host: 127.0.0.1
+          network.host: 0.0.0.0
           discovery.type: single-node
-          plugins.security.disabled: true
+          plugins.security.disabled: false
+          plugins.security.ssl.transport.pemcert_filepath: certs/indexer.pem
+          plugins.security.ssl.transport.pemkey_filepath: certs/indexer-key.pem
+          plugins.security.ssl.transport.pemtrustedcas_filepath: certs/root-ca.pem
+          plugins.security.ssl.transport.enforce_hostname_verification: false
+          plugins.security.ssl.http.enabled: true
+          plugins.security.ssl.http.pemcert_filepath: certs/indexer.pem
+          plugins.security.ssl.http.pemkey_filepath: certs/indexer-key.pem
+          plugins.security.ssl.http.pemtrustedcas_filepath: certs/root-ca.pem
+          plugins.security.authcz.admin_dn:
+            - "CN=node-1,OU=Wazuh,O=Wazuh,L=California,C=US"
+          plugins.security.nodes_dn:
+            - "CN=node-1,OU=Wazuh,O=Wazuh,L=California,C=US"
 
-    - name: Extend Wazuh indexer startup timeout
-      ansible.builtin.file:
-        path: /etc/systemd/system/wazuh-indexer.service.d
-        state: directory
-        owner: root
-        group: root
-        mode: "0755"
+    # ------------------------------------------------------------------
+    # 7. Define internal users (kibanaserver, admin, wazuh)
+    # ------------------------------------------------------------------
+    - name: Hash passwords for internal users
+      ansible.builtin.command: python3 -c "import hashlib; print(hashlib.sha256('{{ indexer_admin_password }}'.encode('utf-8')).hexdigest())"
+      register: password_hash_result
+      changed_when: false
 
-    - name: Configure Wazuh indexer systemd override
+    - name: Configure internal users for Indexer
       ansible.builtin.copy:
-        dest: /etc/systemd/system/wazuh-indexer.service.d/override.conf
+        dest: /etc/wazuh-indexer/opensearch-security/internal_users.yml
         owner: root
-        group: root
-        mode: "0644"
+        group: wazuh-indexer
+        mode: "0660"
         content: |
-          [Service]
-          TimeoutStartSec=600
+          _meta:
+            type: "internalusers"
+            config_version: 2
+          kibanaserver:
+            hash: "{{ password_hash_result.stdout }}"
+          admin:
+            hash: "{{ password_hash_result.stdout }}"
+            reserved: true
+            backend_roles:
+              - "admin"
+          wazuh:
+            hash: "{{ password_hash_result.stdout }}"
+            reserved: true
+            backend_roles:
+              - "wazuh"
 
-    - name: Enable and start Wazuh indexer
-      ansible.builtin.systemd:
-        name: wazuh-indexer
-        daemon_reload: true
-        enabled: true
-        state: started
-
-    - name: Enable Wazuh manager service
-      ansible.builtin.systemd:
-        name: wazuh-manager
-        state: started
-        enabled: true
-
-    - name: Ensure Wazuh dashboard cert directory exists
-      ansible.builtin.file:
-        path: /etc/wazuh-dashboard/certs
-        state: directory
+    # ------------------------------------------------------------------
+    # 8. Define roles (admin, wazuh)
+    # ------------------------------------------------------------------
+    - name: Configure internal roles
+      ansible.builtin.copy:
+        dest: /etc/wazuh-indexer/opensearch-security/internal_roles.yml
         owner: root
-        group: wazuh-dashboard
-        mode: "0750"
+        group: wazuh-indexer
+        mode: "0660"
+        content: |
+          _meta:
+            type: "roles"
+            config_version: 2
+          admin:
+            clusters:
+              - monitor
+              - all
+            indices:
+              - "*:*"
+            grantees:
+              - user: admin
+                backend_roles:
+                  - admin
+          wazuh:
+            clusters:
+              - monitor
+            indices:
+              - "logstash-*:*"
+              - "wazuh-*-*:*"
+            grantees:
+              - user: wazuh
+                backend_roles:
+                  - wazuh
 
-    - name: Generate self-signed TLS certificate for Wazuh dashboard
-      ansible.builtin.command: >-
-        openssl req -x509 -nodes -newkey rsa:2048
-        -keyout /etc/wazuh-dashboard/certs/dashboard-key.pem
-        -out /etc/wazuh-dashboard/certs/dashboard.pem
-        -days 3650
-        -subj /CN={{ inventory_hostname }}
-      args:
-        creates: /etc/wazuh-dashboard/certs/dashboard.pem
+    # ------------------------------------------------------------------
+    # 9. Start Indexer and Manager (force restart to ensure clean state)
+    # ------------------------------------------------------------------
+    - name: Force restart Wazuh Indexer and Manager
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        state: restarted
+        enabled: true
+        daemon_reload: true
+      loop:
+        - wazuh-indexer
+        - wazuh-manager
 
-    - name: Ensure dashboard key permissions
-      ansible.builtin.file:
-        path: /etc/wazuh-dashboard/certs/dashboard-key.pem
+    # ------------------------------------------------------------------
+    # 10. Wait for Indexer to be reachable on 9200
+    # ------------------------------------------------------------------
+    - name: Wait for Indexer Port 9200
+      ansible.builtin.wait_for:
+        port: 9200
+        timeout: 120
+        delay: 5
+      register: wait_indexer
+      until: wait_indexer is succeeded
+      retries: 10
+      delay: 5
+
+    # ------------------------------------------------------------------
+    # 11. Initialize Indexer Security with admin credentials
+    # ------------------------------------------------------------------
+    - name: Initialize Indexer Security (apply config)
+      ansible.builtin.shell: |
+        set -e
+        export JAVA_HOME=/usr/share/wazuh-indexer/jdk
+        /usr/share/wazuh-indexer/plugins/opensearch-security/tools/securityadmin.sh \
+          -cd /etc/wazuh-indexer/opensearch-security/ \
+          -icl \
+          -nhnv \
+          -cacert /etc/wazuh-indexer/certs/root-ca.pem \
+          -cert /etc/wazuh-indexer/certs/indexer.pem \
+          -key /etc/wazuh-indexer/certs/indexer-key.pem \
+          -h 127.0.0.1
+      environment:
+        OPENSEARCH_SECURITY_ADMIN_PASSWORD: "{{ indexer_admin_password }}"
+      no_log: true
+      retries: 10
+      delay: 10
+      register: sec_init
+      until: sec_init.rc == 0
+
+    # ------------------------------------------------------------------
+    # 12. Configure Dashboard (with correct HTTPS + auth)
+    # ------------------------------------------------------------------
+    - name: Configure Wazuh Dashboard
+      ansible.builtin.copy:
+        dest: /etc/wazuh-dashboard/opensearch_dashboards.yml
         owner: root
         group: wazuh-dashboard
         mode: "0640"
+        content: |
+          server.port: 5601
+          server.host: "0.0.0.0"
+          server.ssl.enabled: true
+          server.ssl.certificate: /etc/wazuh-dashboard/certs/dashboard.pem
+          server.ssl.key: /etc/wazuh-dashboard/certs/dashboard-key.pem
+          opensearch.hosts: ["https://127.0.0.1:9200"]
+          opensearch.ssl.verificationMode: certificate
+          opensearch.ssl.certificateAuthorities: ["/etc/wazuh-dashboard/certs/root-ca.pem"]
+          opensearch.username: kibanaserver
+          opensearch.password: "{{ indexer_admin_password }}"
+          opensearch.requestHeadersWhitelist: ["securitytenant","Authorization"]
+          security.multitenancy.enabled: true
+          security.cookie.secure: true
+          uiSettings.overrides.defaultRoute: /app/wazuh
+          opensearch_security.auth.type: "basicauth"
 
-    - name: Ensure dashboard cert permissions
-      ansible.builtin.file:
-        path: /etc/wazuh-dashboard/certs/dashboard.pem
-        owner: root
-        group: wazuh-dashboard
-        mode: "0644"
-
-    - name: Provide root CA for dashboard OpenSearch trust chain
-      ansible.builtin.copy:
-        src: /etc/wazuh-dashboard/certs/dashboard.pem
-        dest: /etc/wazuh-dashboard/certs/root-ca.pem
-        remote_src: true
-        owner: root
-        group: wazuh-dashboard
-        mode: "0644"
-
-    - name: Point Wazuh dashboard at local indexer over HTTP
-      ansible.builtin.lineinfile:
-        path: /etc/wazuh-dashboard/opensearch_dashboards.yml
-        regexp: '^opensearch\.hosts:.*$'
-        line: 'opensearch.hosts: http://localhost:9200'
-
-    - name: Disable dashboard TLS verification for the local HTTP indexer backend
-      ansible.builtin.lineinfile:
-        path: /etc/wazuh-dashboard/opensearch_dashboards.yml
-        regexp: '^opensearch\.ssl\.verificationMode:.*$'
-        line: '#opensearch.ssl.verificationMode: certificate'
-
-    - name: Disable dashboard backend CA reference for the local HTTP indexer backend
-      ansible.builtin.lineinfile:
-        path: /etc/wazuh-dashboard/opensearch_dashboards.yml
-        regexp: '^opensearch\.ssl\.certificateAuthorities:.*$'
-        line: '#opensearch.ssl.certificateAuthorities: ["/etc/wazuh-dashboard/certs/root-ca.pem"]'
-
-    - name: Wait for local indexer to accept connections
-      ansible.builtin.wait_for:
-        host: 127.0.0.1
-        port: 9200
-        timeout: 180
-
-    - name: Enable Wazuh dashboard service
+    # ------------------------------------------------------------------
+    # 13. Start Dashboard
+    # ------------------------------------------------------------------
+    - name: Restart Wazuh Dashboard
       ansible.builtin.systemd:
         name: wazuh-dashboard
         state: restarted
         enabled: true
 
-- name: Install Wazuh agents on non-management servers
+    # ------------------------------------------------------------------
+    # 14. Verify all services are running
+    # ------------------------------------------------------------------
+    - name: Verify Wazuh Manager is running
+      ansible.builtin.systemd:
+        name: wazuh-manager
+        state: started
+        enabled: true
+      register: manager_status
+      until: manager_status.status.ActiveState == "active"
+      retries: 10
+      delay: 5
+
+    - name: Verify Wazuh Indexer is running
+      ansible.builtin.systemd:
+        name: wazuh-indexer
+        state: started
+        enabled: true
+      register: indexer_status
+      until: indexer_status.status.ActiveState == "active"
+      retries: 10
+      delay: 5
+
+    - name: Verify Wazuh Dashboard is running
+      ansible.builtin.systemd:
+        name: wazuh-dashboard
+        state: started
+        enabled: true
+      register: dashboard_status
+      until: dashboard_status.status.ActiveState == "active"
+      retries: 10
+      delay: 5
+
+    # ------------------------------------------------------------------
+    # 15. Wait for Dashboard Port 5601
+    # ------------------------------------------------------------------
+    - name: Wait for Dashboard Port 5601
+      ansible.builtin.wait_for:
+        port: 5601
+        timeout: 120
+        delay: 5
+      register: wait_dashboard
+      until: wait_dashboard is succeeded
+      retries: 10
+      delay: 5
+
+    # ------------------------------------------------------------------
+    # 16. Test connectivity to Indexer and Dashboard
+    # ------------------------------------------------------------------
+    - name: Test Indexer connectivity
+      ansible.builtin.uri:
+        url: "https://127.0.0.1:9200"
+        validate_certs: false
+        method: GET
+        status_code: 200
+      register: indexer_test
+      until: indexer_test.status == 200
+      retries: 10
+      delay: 5
+      ignore_errors: true
+
+    - name: Test Dashboard connectivity
+      ansible.builtin.uri:
+        url: "https://127.0.0.1:5601"
+        validate_certs: false
+        method: GET
+        status_code: 200
+      register: dashboard_test
+      until: dashboard_test.status == 200
+      retries: 10
+      delay: 5
+      ignore_errors: true
+
+    # ------------------------------------------------------------------
+    # 17. Final status report
+    # ------------------------------------------------------------------
+    - name: Display final service status
+      ansible.builtin.debug:
+        msg:
+          - "Wazuh Manager: {{ manager_status.status.ActiveState }}"
+          - "Wazuh Indexer: {{ indexer_status.status.ActiveState }}"
+          - "Wazuh Dashboard: {{ dashboard_status.status.ActiveState }}"
+          - "Indexer Test: {{ indexer_test.status | default('N/A') }}"
+          - "Dashboard Test: {{ dashboard_test.status | default('N/A') }}"
+          - "Access Dashboard at: https://{{ ansible_host }}:5601"
+          - "Login with: admin / {{ indexer_admin_password }}"
+
+- name: Install Wazuh Agents
   hosts: agents
-  gather_facts: true
+  become: true
   tasks:
-    - name: Add Wazuh archive keyring
+    - name: Add Wazuh repository to Agents
       ansible.builtin.shell: |
         set -eu
-        curl -fsSL https://packages.wazuh.com/key/GPG-KEY-WAZUH | gpg --dearmor -o /usr/share/keyrings/wazuh.gpg
+        rm -f /usr/share/keyrings/wazuh.gpg
+        curl -s https://packages.wazuh.com/key/GPG-KEY-WAZUH | gpg --no-default-keyring --keyring gnupg-ring:/usr/share/keyrings/wazuh.gpg --import && chmod 644 /usr/share/keyrings/wazuh.gpg
+        echo "deb [signed-by=/usr/share/keyrings/wazuh.gpg] https://packages.wazuh.com/4.x/apt/ stable main" | tee /etc/apt/sources.list.d/wazuh.list
       args:
-        creates: /usr/share/keyrings/wazuh.gpg
-
-    - name: Add Wazuh APT repository
-      ansible.builtin.copy:
-        dest: /etc/apt/sources.list.d/wazuh.list
-        mode: "0644"
-        content: |
-          deb [signed-by=/usr/share/keyrings/wazuh.gpg] https://packages.wazuh.com/4.x/apt/ stable main
+        executable: /bin/bash
 
     - name: Install Wazuh agent
       ansible.builtin.apt:
         name: wazuh-agent
         state: present
         update_cache: true
-      register: wazuh_agent_pkg
-      retries: 5
-      delay: 15
-      until: wazuh_agent_pkg is succeeded
 
-    - name: Point agent to Wazuh manager
+    - name: Point agent to Manager IP
       ansible.builtin.replace:
         path: /var/ossec/etc/ossec.conf
         regexp: "<address>.*</address>"
-        replace: "<address>{{ wazuh_manager_ip }}</address>"
+        replace: "<address>{{ hostvars['management']['wazuh_manager_ip'] if wazuh_manager_ip is undefined else wazuh_manager_ip }}</address>"
 
-    - name: Enable Wazuh agent service
+    - name: Enable and Start Wazuh Agent
       ansible.builtin.systemd:
         name: wazuh-agent
-        state: started
+        state: restarted
         enabled: true
 
 - name: Restrict bastion administration path
